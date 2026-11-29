@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from command_library import CommandLibrary, CommandDefinition, ParsedCommand
 
 BASE = Path(os.environ["TELEGRAM_QUEUE_DIR"]).expanduser()
 PENDING = BASE / "pending"
@@ -35,6 +36,43 @@ if not TOKEN:
     raise RuntimeError(f"Telegram token file is empty: {TOKEN_FILE}")
 
 API = f"https://api.telegram.org/bot{TOKEN}"
+
+COMMANDS = {
+    "addlist": CommandDefinition(
+        name="addlist",
+        description="add items to shopping list",
+        requires_parameters=True,
+        example="/addlist milk, bread"
+    ),
+    "addcart": CommandDefinition(
+        name="addcart",
+        description="Add items to shopping carts",
+        requires_parameters=True,
+        example="/addcart milk, 2"
+    ),
+    "viewlist": CommandDefinition(name="viewlist", description="View shopping list"),
+    "viewcart": CommandDefinition(name="viewcart", description="View your shopping carts"),
+    "cartvalue": CommandDefinition(name="cartvalue", description="Check cart value"),
+    "clearcart": CommandDefinition(name="clearcart", description="Clear shopping carts"),
+    "help": CommandDefinition(
+        name="help",
+        description="Show available commands"
+    ),
+}
+
+commandlibrary = CommandLibrary(COMMANDS)
+
+def handle_help():
+    commands = "\n".join(
+        f"/{name} - {definition.description}"
+        for name, definition in COMMANDS.items()
+    )
+    notification = {
+        "text": commands,
+        "try_count": 0,
+    }
+    notificationpath = new_notification_path()
+    atomic_write(notificationpath, notification)
 
 for directory in (PENDING, SENDMESSAGE, COMPLETED, FAILED):
     if not directory.is_dir():
@@ -61,6 +99,23 @@ def telegram(method, data, timeout=40):
         raise RuntimeError(f"Telegram API call failed: {method}")
     return result["result"]
 
+def register_commands():
+    """Register commands shown in Telegram's command menu."""
+    commands = [
+        {
+            "command": name,
+            "description": definition.description
+        }
+        for name, definition in COMMANDS.items()
+    ]
+
+    commands.append({
+        "command": "help",
+        "description": "Show available commands"
+    })
+
+    telegram("setMyCommands", {"commands": commands})
+    print("Telegram commands registered", flush=True)
 
 def atomic_write(path, data):
     """Write JSON to a temporary file, then atomically publish it."""
@@ -103,6 +158,16 @@ def new_task_path():
             return path
     raise RuntimeError("Could not generate a unique task filename")
 
+def new_notification_path():
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    alphabet = string.ascii_lowercase + string.digits
+    # Four random characters, checking for an existing filename.
+    for _ in range(100):
+        suffix = "".join(secrets.choice(alphabet) for _ in range(4))
+        path = SENDMESSAGE / f"{timestamp}-{suffix}.json"
+        if not path.exists():
+            return path
+    raise RuntimeError("Could not generate a unique task filename")
 
 def receive_messages(offset):
     """Persist authorized text messages before advancing the polling offset."""
@@ -130,12 +195,32 @@ def receive_messages(offset):
         )
 
         if authorized and not task_exists(update_id):
+            try:
+                inputcommand = commandlibrary.parse(text)
+            except ValueError as e:
+                print("Invalid command: %s", e)
+                notification = {
+                    "text": str(e),
+                    "try_count": 0,
+                }
+                notificationpath = new_notification_path()
+                atomic_write(notificationpath, notification)
+                offset = update_id + 1
+                continue
+            if inputcommand.name == "help":
+                handle_help()
+                offset = update_id + 1
+                continue     
             path = new_task_path()
             task = {
                 "task_id": path.stem,
                 "update_id": update_id,
                 "chat_id": CHAT_ID,
-                "text": text,
+                "text": (
+                    f"{inputcommand.name} {inputcommand.parameters}"
+                    if inputcommand.parameters
+                    else inputcommand.name
+                ),
                 "created_at": message.get("date"),
             }
             # If this write fails, the function raises and the offset is not
@@ -201,6 +286,7 @@ def send_pending():
 
 
 def main():
+    register_commands()
     offset = 0
     while True:
         try:
